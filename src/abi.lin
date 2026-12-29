@@ -60,16 +60,16 @@ pub const SCARD_W_REMOVED_CARD: U32 = 0x80100069u32
 
 /// OS-accurate PC/SC scalar ABI types.
 @When(BuildTarget.OS == .MacOS)
-pub type PcscLong = I32
+pub alias PcscLong = I32
 
 @When(BuildTarget.OS == .MacOS)
-pub type PcscDword = U32
+pub alias PcscDword = U32
 
 @When(BuildTarget.OS == .MacOS)
-pub type PcscContextHandle = I32
+pub alias PcscContextHandle = I32
 
 @When(BuildTarget.OS == .MacOS)
-pub type PcscCardHandle = I32
+pub alias PcscCardHandle = I32
 
 @When(BuildTarget.OS == .Windows)
 pub type PcscLong = I32
