@@ -72,28 +72,28 @@ pub alias PcscContextHandle = I32
 pub alias PcscCardHandle = I32
 
 @When(BuildTarget.OS == .Windows)
-pub type PcscLong = I32
+pub alias PcscLong = I32
 
 @When(BuildTarget.OS == .Windows)
-pub type PcscDword = U32
+pub alias PcscDword = U32
 
 @When(BuildTarget.OS == .Windows)
-pub type PcscContextHandle = U64
+pub alias PcscContextHandle = U64
 
 @When(BuildTarget.OS == .Windows)
-pub type PcscCardHandle = U64
+pub alias PcscCardHandle = U64
 
 @When(BuildTarget.OS != .MacOS && BuildTarget.OS != .Windows)
-pub type PcscLong = ISize
+pub alias PcscLong = ISize
 
 @When(BuildTarget.OS != .MacOS && BuildTarget.OS != .Windows)
-pub type PcscDword = USize
+pub alias PcscDword = USize
 
 @When(BuildTarget.OS != .MacOS && BuildTarget.OS != .Windows)
-pub type PcscContextHandle = ISize
+pub alias PcscContextHandle = ISize
 
 @When(BuildTarget.OS != .MacOS && BuildTarget.OS != .Windows)
-pub type PcscCardHandle = ISize
+pub alias PcscCardHandle = ISize
 
 /// Returns the ordered default PC/SC shared library paths for the current OS.
 @When(BuildTarget.OS == .MacOS)
@@ -222,8 +222,11 @@ pub fun ToCStrBytes(s: String) -> ?List[U8] {
 	.Some(out)
 }
 
-/// Allocates a zero-initialized `List[U8]` of exact length `n`.
+/// Allocates a zero-initialized `List[U8]` of exact length `n` (clamped to empty for `n <= 0`).
 pub fun ZeroBuffer(n: I64) -> List[U8] {
+	if n <= 0 {
+		return []
+	}
 	let buf = List[U8].WithCapacity(n)
 	var i: I64 = 0
 	for i < n {

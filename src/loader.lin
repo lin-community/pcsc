@@ -7,6 +7,12 @@ import core.ffi
 import dynload
 import iso7816
 
+/// Maximum command APDU byte length accepted for a single `SCardTransmit` call.
+const MAX_APDU_SEND_BYTES: I64 = 262144
+
+/// Maximum receive buffer byte length accepted for `SCardTransmit`.
+const MAX_RECV_BUF_BYTES: I64 = 262144
+
 /// Snapshot of card status returned by `SCardStatus`.
 pub struct CardStatusInfo {
 	pub readerName: String
@@ -111,6 +117,8 @@ def PcscContext {
 		let vt = try lib.Table()
 		var hCtx: PcscContextHandle = 0 as PcscContextHandle
 		let fnEst = vt.establishContext
+		// SAFETY: `fnEst` is resolved via `dynload.SafeRegistry` from `SCardEstablishContext`
+		// with matching OS C ABI; `&hCtx` is a valid aligned stack out-pointer for the call duration.
 		let rc = unsafe { fnEst.Call(scope as PcscDword, .None, .None, &hCtx) }
 		if rc as I64 != 0 {
 			return .Err(PcscErr("SCardEstablishContext", rc))
@@ -125,6 +133,8 @@ def PcscContext {
 		}
 		let fnList = self.state.vt.listReaders
 		var cch: PcscDword = 0 as PcscDword
+		// SAFETY: `fnList` is resolved from `SCardListReaders[A]`; `self.state.handle` is a live
+		// `SCARDCONTEXT` (`!released`), NULL mszReaders requests size only, `&cch` is a valid stack out-pointer.
 		let rc1 = unsafe { fnList.Call(self.state.handle, .None, .None, &cch) }
 		let code1 = rc1 as I64 as U32
 		if code1 == SCARD_E_NO_READERS_AVAILABLE {
@@ -138,8 +148,10 @@ def PcscContext {
 			return .Err(iso7816.CardError.Transport("pcsc SCardListReaders returned invalid length"))
 		}
 		let buf = ZeroBuffer(needed)
+		cch = needed as PcscDword
 		var rc2: PcscLong = 0 as PcscLong
 		fixed (buf) {
+			// SAFETY: `buf` is pinned by `fixed` with `buf.Len() == needed` (> 0, <= 65536) matching `cch`.
 			rc2 = unsafe {
 				fnList.Call(self.state.handle, .None, .Some(buf.AsPtr()), &cch)
 			}
@@ -148,12 +160,10 @@ def PcscContext {
 			return .Err(PcscErr("SCardListReaders", rc2))
 		}
 		let actual = cch as I64
-		let sliceLen = if actual < buf.Len() {
-			actual
-		} else {
-			buf.Len()
+		if actual < 0 || actual > buf.Len() {
+			return .Err(iso7816.CardError.Transport("pcsc SCardListReaders returned out-of-bounds length"))
 		}
-		.Ok(ParseMultiString(buf.AsSlice()[0..sliceLen]))
+		.Ok(ParseMultiString(buf.AsSlice()[0..actual]))
 	}
 
 	/// Connects to `readerName` and returns a `PcscTransport` implementing `iso7816.CardTransport`.
@@ -166,6 +176,9 @@ def PcscContext {
 		if self.state.released {
 			return .Err(iso7816.CardError.Transport("pcsc context already released"))
 		}
+		if readerName.Len() == 0 {
+			return .Err(iso7816.CardError.Transport("reader name must not be empty"))
+		}
 		let cReader = match ToCStrBytes(readerName) {
 			.Some(b) => b
 			.None => return .Err(iso7816.CardError.Transport("reader name contains interior NUL byte"))
@@ -175,6 +188,7 @@ def PcscContext {
 		var activeProto: PcscDword = 0 as PcscDword
 		var rc: PcscLong = 0 as PcscLong
 		fixed (cReader) {
+			// SAFETY: `cReader` is pinned NUL-terminated UTF-8 bytes; `&hCard` and `&activeProto` are valid stack out-pointers.
 			rc = unsafe {
 				fnConn.Call(
 					self.state.handle,
@@ -208,6 +222,8 @@ def PcscContext {
 		}
 		self.state.released = true
 		let fnRel = self.state.vt.releaseContext
+		// SAFETY: `self.state.handle` was established by `SCardEstablishContext` and is released at most once
+		// due to the `self.state.released` guard above.
 		let rc = unsafe { fnRel.Call(self.state.handle) }
 		if rc as I64 != 0 {
 			return .Err(PcscErr("SCardReleaseContext", rc))
@@ -249,6 +265,9 @@ def PcscTransport {
 		if !self.connected {
 			return .Err(iso7816.CardError.Transport("pcsc card transport is disconnected"))
 		}
+		if self.ctx.released {
+			return .Err(iso7816.CardError.Transport("pcsc context already released"))
+		}
 		let nameBuf = ZeroBuffer(512)
 		var nameLen: PcscDword = 512 as PcscDword
 		var state: PcscDword = 0 as PcscDword
@@ -258,6 +277,8 @@ def PcscTransport {
 		let fnStatus = self.ctx.vt.status
 		var rc: PcscLong = 0 as PcscLong
 		fixed (nameBuf, atrBuf) {
+			// SAFETY: `nameBuf` (512B) and `atrBuf` (MAX_ATR_SIZE=33B) are pinned with matching capacities in `nameLen`/`atrLen`;
+			// all scalar out-pointers live on the stack for the duration of the FFI call.
 			rc = unsafe {
 				fnStatus.Call(
 					self.cardHandle,
@@ -277,13 +298,22 @@ def PcscTransport {
 		if actualAtrLen < 0 || actualAtrLen > MAX_ATR_SIZE {
 			return .Err(iso7816.CardError.Transport("pcsc SCardStatus returned invalid ATR length"))
 		}
+		let actualNameLen = nameLen as I64
+		if actualNameLen < 0 || actualNameLen > nameBuf.Len() {
+			return .Err(iso7816.CardError.Transport("pcsc SCardStatus returned invalid reader name length"))
+		}
 		let atr = List[U8].WithCapacity(actualAtrLen)
 		var i: I64 = 0
 		for i < actualAtrLen {
 			atr.Push(atrBuf[i])
 			i += 1
 		}
-		let names = ParseMultiString(nameBuf.AsSlice()[0..nameBuf.Len()])
+		let nameSliceLen = if actualNameLen > 0 {
+			actualNameLen
+		} else {
+			nameBuf.Len()
+		}
+		let names = ParseMultiString(nameBuf.AsSlice()[0..nameSliceLen])
 		let rname = if names.Len() > 0 {
 			names[0]
 		} else {
@@ -303,7 +333,11 @@ def PcscTransport {
 			return .Ok(.())
 		}
 		self.connected = false
+		if self.ctx.released {
+			return .Err(iso7816.CardError.Transport("pcsc context already released"))
+		}
 		let fnDisc = self.ctx.vt.disconnect
+		// SAFETY: `self.cardHandle` is a live handle belonging to an active context and disconnected at most once.
 		let rc = unsafe { fnDisc.Call(self.cardHandle, disposition as PcscDword) }
 		if rc as I64 != 0 {
 			return .Err(PcscErr("SCardDisconnect", rc))
@@ -318,8 +352,17 @@ def PcscTransport: iso7816.CardTransport {
 		if !self.connected {
 			return .Err(iso7816.CardError.Transport("pcsc card transport is disconnected"))
 		}
+		if self.ctx.released {
+			return .Err(iso7816.CardError.Transport("pcsc context already released"))
+		}
 		if apdu.Len() < 4 {
 			return .Err(iso7816.CardError.New(.InvalidApdu, "command APDU must be at least 4 bytes"))
+		}
+		if apdu.Len() > MAX_APDU_SEND_BYTES {
+			return .Err(iso7816.CardError.New(.InvalidApdu, "command APDU exceeds maximum allowed length"))
+		}
+		if self.maxRecvBuf < 2 || self.maxRecvBuf > MAX_RECV_BUF_BYTES {
+			return .Err(iso7816.CardError.Transport("pcsc receive buffer limit out of bounds"))
 		}
 		let sendBuf = List[U8].WithCapacity(apdu.Len())
 		bytes.AppendSlice(sendBuf, apdu)
@@ -330,6 +373,8 @@ def PcscTransport: iso7816.CardTransport {
 		let fnTx = self.ctx.vt.transmit
 		var rc: PcscLong = 0 as PcscLong
 		fixed (sendPci, recvPci, sendBuf, recvBuf) {
+			// SAFETY: All 4 buffers are non-empty and pinned by `fixed`; `sendBuf.Len()` (4..262144) fits
+			// `PcscDword` without truncation, and `recvLen` equals `recvBuf.Len()` (`self.maxRecvBuf`).
 			rc = unsafe {
 				fnTx.Call(
 					self.cardHandle,
@@ -369,7 +414,11 @@ def PcscTransport: iso7816.CardTransport {
 		if !self.connected {
 			return .Err(iso7816.CardError.Transport("pcsc card transport is disconnected"))
 		}
+		if self.ctx.released {
+			return .Err(iso7816.CardError.Transport("pcsc context already released"))
+		}
 		let fnDisc = self.ctx.vt.disconnect
+		// SAFETY: `self.cardHandle` is active under a live context; `SCARD_RESET_CARD` resets and releases it.
 		let rcDisc = unsafe {
 			fnDisc.Call(self.cardHandle, SCARD_RESET_CARD as PcscDword)
 		}
@@ -386,6 +435,7 @@ def PcscTransport: iso7816.CardTransport {
 		var activeProto: PcscDword = 0 as PcscDword
 		var rcConn: PcscLong = 0 as PcscLong
 		fixed (cReader) {
+			// SAFETY: `cReader` is pinned NUL-terminated UTF-8 bytes; `&hCard`/`&activeProto` are stack out-pointers.
 			rcConn = unsafe {
 				fnConn.Call(
 					self.ctx.handle,

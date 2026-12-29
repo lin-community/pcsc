@@ -50,6 +50,61 @@ pub fun TestLoadErrors(t: ^testing.Test) {
 }
 
 @Test
+pub fun TestAbiBoundaryGuardsAndHelpers(t: ^testing.Test) {
+	// ZeroBuffer negative/zero/positive guards.
+	t.Equal(ZeroBuffer(-10).Len(), 0, "negative ZeroBuffer returns empty")
+	t.Equal(ZeroBuffer(0).Len(), 0, "zero ZeroBuffer returns empty")
+	let zb = ZeroBuffer(5)
+	t.Equal(zb.Len(), 5, "positive ZeroBuffer length")
+	var i: I64 = 0
+	for i < zb.Len() {
+		t.Equal(zb[i], 0u8, "ZeroBuffer byte must be zero")
+		i += 1
+	}
+
+	// ParseMultiString edge cases: empty slice, single trailing item without NUL, early double-NUL.
+	let none: List[U8] = []
+	t.Equal(ParseMultiString(none.AsSlice()).Len(), 0, "empty slice yields 0 readers")
+	let noNul: List[U8] = [b'A', b'B']
+	let parsedNoNul = ParseMultiString(noNul.AsSlice())
+	t.Equal(parsedNoNul.Len(), 1, "unterminated single reader")
+	t.Equal(parsedNoNul[0], "AB", "unterminated reader text")
+	let earlyStop: List[U8] = [b'R', b'1', 0u8, 0u8, b'R', b'2', 0u8, 0u8]
+	let parsedEarly = ParseMultiString(earlyStop.AsSlice())
+	t.Equal(parsedEarly.Len(), 1, "double NUL terminates multi-string")
+	t.Equal(parsedEarly[0], "R1", "first reader before double NUL")
+
+	// ToCStrBytes valid and invalid cases.
+	match ToCStrBytes("Reader A") {
+		.Some(bs) => {
+			t.Equal(bs.Len(), 9, "cstr length includes NUL")
+			t.Equal(bs[8], 0u8, "trailing NUL present")
+		}
+		.None => t.Fail("valid string must convert to C string")
+	}
+	match ToCStrBytes("") {
+		.Some(bs) => {
+			t.Equal(bs.Len(), 1, "empty cstr has single NUL byte")
+			t.Equal(bs[0], 0u8, "empty cstr byte is NUL")
+		}
+		.None => t.Fail("empty string must convert to NUL")
+	}
+
+	// EncodeIoRequest verifies protocol and struct length encoding.
+	let pciT0 = EncodeIoRequest(SCARD_PROTOCOL_T0)
+	t.Equal(pciT0[0], 0x01u8, "T0 protocol LSB")
+	t.Equal(pciT0[pciT0.Len() / 2], pciT0.Len() as U8, "cbPciLength equals encoded struct size")
+
+	// Status decoder covers unknown hex formatting and known codes.
+	t.Equal(PcscStatusName(0x80109999u32), "SCARD_STATUS_0x80109999", "unknown status hex")
+	t.Equal(PcscStatusName(SCARD_E_INVALID_HANDLE), "SCARD_E_INVALID_HANDLE", "invalid handle")
+	t.Equal(PcscStatusName(SCARD_W_REMOVED_CARD), "SCARD_W_REMOVED_CARD", "removed card")
+	t.Assert(SymListReaders().StartsWith("SCardListReaders"), "SymListReaders prefix")
+	t.Assert(SymConnect().StartsWith("SCardConnect"), "SymConnect prefix")
+	t.Assert(SymStatus().StartsWith("SCardStatus"), "SymStatus prefix")
+}
+
+@Test
 pub fun TestMockPcscDylibEndToEndWithIso7816(t: ^testing.Test) {
 	let shimPath = match os.LookupEnv("LIN_PCSC_LIB") {
 		.Some(p) => p
@@ -172,6 +227,7 @@ pub fun TestMockPcscDylibEndToEndWithIso7816(t: ^testing.Test) {
 					var calls: U32 = 0u32
 					var errs: U32 = 0u32
 					var resets: U32 = 0u32
+					// SAFETY: `mock_pcsc_stats` takes three U32 out-pointers; all three stack locals remain valid.
 					unsafe {
 						statsFn.Call(&calls, &errs, &resets)
 					}
