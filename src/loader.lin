@@ -1,0 +1,408 @@
+//! Dynamic PC/SC library loader, context manager, and `iso7816.CardTransport` adapter.
+//!
+//! Designed strictly for lawful smart card communication over OS PC/SC stacks via `dynload 0.1.5`.
+
+import bytes
+import core.ffi
+import dynload
+import iso7816
+
+/// Snapshot of card status returned by `SCardStatus`.
+pub struct CardStatusInfo {
+	pub readerName: String
+	pub state: U32
+	pub activeProtocol: U32
+	pub atr: List[U8]
+}
+
+/// Resolved PC/SC C ABI function table (scalar and pointer parameters only).
+pub struct PcscVtable {
+	pub path: String
+	pub establishContext: ffi.CFunc[(PcscDword, ?*ffi.CVoid, ?*ffi.CVoid, *PcscContextHandle) -> PcscLong]
+	pub releaseContext: ffi.CFunc[(PcscContextHandle) -> PcscLong]
+	pub listReaders: ffi.CFunc[(PcscContextHandle, ?*U8, ?*U8, *PcscDword) -> PcscLong]
+	pub connect: ffi.CFunc[(PcscContextHandle, *U8, PcscDword, PcscDword, *PcscCardHandle, *PcscDword) -> PcscLong]
+	pub status: ffi.CFunc[(PcscCardHandle, ?*U8, *PcscDword, *PcscDword, *PcscDword, ?*U8, *PcscDword) -> PcscLong]
+	pub transmit: ffi.CFunc[(PcscCardHandle, *U8, *U8, PcscDword, ?*U8, *U8, *PcscDword) -> PcscLong]
+	pub disconnect: ffi.CFunc[(PcscCardHandle, PcscDword) -> PcscLong]
+}
+
+fun ResolvePcscVtable(handle: dynload.DynHandle, path: String) -> PcscVtable ! dynload.DynError {
+	let sEstablish = try dynload.Sym(handle, "SCardEstablishContext")
+	let sRelease = try dynload.Sym(handle, "SCardReleaseContext")
+	let sList = try dynload.Sym(handle, SymListReaders())
+	let sConnect = try dynload.Sym(handle, SymConnect())
+	let sStatus = try dynload.Sym(handle, SymStatus())
+	let sTransmit = try dynload.Sym(handle, "SCardTransmit")
+	let sDisconnect = try dynload.Sym(handle, "SCardDisconnect")
+	.Ok(PcscVtable{
+		path: path
+		establishContext: sEstablish.AsFunc[(PcscDword, ?*ffi.CVoid, ?*ffi.CVoid, *PcscContextHandle) -> PcscLong]()
+		releaseContext: sRelease.AsFunc[(PcscContextHandle) -> PcscLong]()
+		listReaders: sList.AsFunc[(PcscContextHandle, ?*U8, ?*U8, *PcscDword) -> PcscLong]()
+		connect: sConnect.AsFunc[(PcscContextHandle, *U8, PcscDword, PcscDword, *PcscCardHandle, *PcscDword) -> PcscLong]()
+		status: sStatus.AsFunc[(PcscCardHandle, ?*U8, *PcscDword, *PcscDword, *PcscDword, ?*U8, *PcscDword) -> PcscLong]()
+		transmit: sTransmit.AsFunc[(PcscCardHandle, *U8, *U8, PcscDword, ?*U8, *U8, *PcscDword) -> PcscLong]()
+		disconnect: sDisconnect.AsFunc[(PcscCardHandle, PcscDword) -> PcscLong]()
+	})
+}
+
+fun PcscErr(op: String, code: PcscLong) -> iso7816.CardError {
+	let u = code as I64 as U32
+	iso7816.CardError.Transport("pcsc " + op + " failed: " + PcscStatusName(u))
+}
+
+/// Safe dynamically loaded PC/SC library handle backed by `dynload.SafeRegistry`.
+pub struct PcscLib {
+	registry: dynload.SafeRegistry[PcscVtable]
+}
+
+def PcscLib {
+	/// Loads the PC/SC library from an exact explicit filesystem path.
+	pub fun Load(path: String) -> PcscLib ! iso7816.CardError {
+		if path.Len() == 0 {
+			return .Err(iso7816.CardError.Transport("pcsc library path must not be empty"))
+		}
+		let reg = dynload.SafeRegistry[PcscVtable].New()
+		match reg.LoadFrom(path, ResolvePcscVtable) {
+			.Ok(_) => .Ok(PcscLib{ registry: reg })
+			.Err(e) => .Err(iso7816.CardError.Transport("pcsc load failed: " + e.ToString()))
+		}
+	}
+
+	/// Loads PC/SC from `LIN_PCSC_LIB` (if set) or the host OS default paths.
+	pub fun LoadDefault() -> PcscLib ! iso7816.CardError {
+		let reg = dynload.SafeRegistry[PcscVtable].New()
+		let cands = CandidatePcscLibraries("")
+		match reg.LoadCandidates(cands, ResolvePcscVtable) {
+			.Ok(_) => .Ok(PcscLib{ registry: reg })
+			.Err(e) => .Err(iso7816.CardError.Transport("pcsc default load failed: " + e.ToString()))
+		}
+	}
+
+	/// Returns the resolved dynamic library path.
+	pub fun LoadedPath(self) -> String {
+		self.registry.CurrentPath()
+	}
+
+	/// Returns the active resolved function table.
+	pub fun Table(self) -> PcscVtable ! iso7816.CardError {
+		match self.registry.Current() {
+			.Some(vt) => .Ok(vt)
+			.None => .Err(iso7816.CardError.Transport("pcsc library not loaded"))
+		}
+	}
+}
+
+struct ContextState {
+	vt: PcscVtable
+	handle: PcscContextHandle
+	released: Bool
+}
+
+/// Active PC/SC resource manager context (`SCARDCONTEXT`).
+pub struct PcscContext {
+	state: ^ContextState
+}
+
+def PcscContext {
+	/// Establishes a new PC/SC context for the specified scope (`SCARD_SCOPE_USER` recommended).
+	pub fun Establish(lib: PcscLib, scope: U32) -> PcscContext ! iso7816.CardError {
+		let vt = try lib.Table()
+		var hCtx: PcscContextHandle = 0 as PcscContextHandle
+		let fnEst = vt.establishContext
+		let rc = unsafe { fnEst.Call(scope as PcscDword, .None, .None, &hCtx) }
+		if rc as I64 != 0 {
+			return .Err(PcscErr("SCardEstablishContext", rc))
+		}
+		.Ok(PcscContext{ state: box ContextState{ vt: vt; handle: hCtx; released: false } })
+	}
+
+	/// Enumerates available smart card readers.
+	pub fun ListReaders(self) -> List[String] ! iso7816.CardError {
+		if self.state.released {
+			return .Err(iso7816.CardError.Transport("pcsc context already released"))
+		}
+		let fnList = self.state.vt.listReaders
+		var cch: PcscDword = 0 as PcscDword
+		let rc1 = unsafe { fnList.Call(self.state.handle, .None, .None, &cch) }
+		let code1 = rc1 as I64 as U32
+		if code1 == SCARD_E_NO_READERS_AVAILABLE {
+			return .Ok([])
+		}
+		if code1 != SCARD_S_SUCCESS {
+			return .Err(PcscErr("SCardListReaders(size)", rc1))
+		}
+		let needed = cch as I64
+		if needed <= 0 || needed > 65536 {
+			return .Err(iso7816.CardError.Transport("pcsc SCardListReaders returned invalid length"))
+		}
+		let buf = ZeroBuffer(needed)
+		var rc2: PcscLong = 0 as PcscLong
+		fixed (buf) {
+			rc2 = unsafe {
+				fnList.Call(self.state.handle, .None, .Some(buf.AsPtr()), &cch)
+			}
+		}
+		if rc2 as I64 != 0 {
+			return .Err(PcscErr("SCardListReaders", rc2))
+		}
+		let actual = cch as I64
+		let sliceLen = if actual < buf.Len() {
+			actual
+		} else {
+			buf.Len()
+		}
+		.Ok(ParseMultiString(buf.AsSlice()[0..sliceLen]))
+	}
+
+	/// Connects to `readerName` and returns a `PcscTransport` implementing `iso7816.CardTransport`.
+	pub fun Connect(
+		self,
+		readerName: String,
+		shareMode: U32,
+		preferredProtocols: U32,
+	) -> PcscTransport ! iso7816.CardError {
+		if self.state.released {
+			return .Err(iso7816.CardError.Transport("pcsc context already released"))
+		}
+		let cReader = match ToCStrBytes(readerName) {
+			.Some(b) => b
+			.None => return .Err(iso7816.CardError.Transport("reader name contains interior NUL byte"))
+		}
+		let fnConn = self.state.vt.connect
+		var hCard: PcscCardHandle = 0 as PcscCardHandle
+		var activeProto: PcscDword = 0 as PcscDword
+		var rc: PcscLong = 0 as PcscLong
+		fixed (cReader) {
+			rc = unsafe {
+				fnConn.Call(
+					self.state.handle,
+					cReader.AsPtr(),
+					shareMode as PcscDword,
+					preferredProtocols as PcscDword,
+					&hCard,
+					&activeProto,
+				)
+			}
+		}
+		if rc as I64 != 0 {
+			return .Err(PcscErr("SCardConnect", rc))
+		}
+		.Ok(PcscTransport{
+			ctx: self.state
+			readerName: readerName
+			shareMode: shareMode
+			preferredProtocols: preferredProtocols
+			cardHandle: hCard
+			activeProtocol: activeProto as I64 as U32
+			connected: true
+			maxRecvBuf: DEFAULT_RECV_BUF_SIZE
+		})
+	}
+
+	/// Idempotently releases the underlying `SCARDCONTEXT`.
+	pub fun Release(self) -> Unit ! iso7816.CardError {
+		if self.state.released {
+			return .Ok(.())
+		}
+		self.state.released = true
+		let fnRel = self.state.vt.releaseContext
+		let rc = unsafe { fnRel.Call(self.state.handle) }
+		if rc as I64 != 0 {
+			return .Err(PcscErr("SCardReleaseContext", rc))
+		}
+		.Ok(.())
+	}
+}
+
+/// Connected PC/SC smart card transport implementing `iso7816.CardTransport`.
+pub struct PcscTransport {
+	ctx: ^ContextState
+	readerName: String
+	shareMode: U32
+	preferredProtocols: U32
+	cardHandle: PcscCardHandle
+	activeProtocol: U32
+	connected: Bool
+	maxRecvBuf: I64
+}
+
+def PcscTransport {
+	/// Returns the connected reader name.
+	pub fun ReaderName(self) -> String {
+		self.readerName
+	}
+
+	/// Returns the negotiated active protocol (`SCARD_PROTOCOL_T0` or `SCARD_PROTOCOL_T1`).
+	pub fun ActiveProtocol(self) -> U32 {
+		self.activeProtocol
+	}
+
+	/// Returns `true` while the card handle is connected.
+	pub fun IsConnected(self) -> Bool {
+		self.connected
+	}
+
+	/// Queries card status, active protocol, and raw ISO 7816-3 ATR bytes via `SCardStatus`.
+	pub fun Status(self) -> CardStatusInfo ! iso7816.CardError {
+		if !self.connected {
+			return .Err(iso7816.CardError.Transport("pcsc card transport is disconnected"))
+		}
+		let nameBuf = ZeroBuffer(512)
+		var nameLen: PcscDword = 512 as PcscDword
+		var state: PcscDword = 0 as PcscDword
+		var proto: PcscDword = 0 as PcscDword
+		let atrBuf = ZeroBuffer(MAX_ATR_SIZE)
+		var atrLen: PcscDword = MAX_ATR_SIZE as PcscDword
+		let fnStatus = self.ctx.vt.status
+		var rc: PcscLong = 0 as PcscLong
+		fixed (nameBuf, atrBuf) {
+			rc = unsafe {
+				fnStatus.Call(
+					self.cardHandle,
+					.Some(nameBuf.AsPtr()),
+					&nameLen,
+					&state,
+					&proto,
+					.Some(atrBuf.AsPtr()),
+					&atrLen,
+				)
+			}
+		}
+		if rc as I64 != 0 {
+			return .Err(PcscErr("SCardStatus", rc))
+		}
+		let actualAtrLen = atrLen as I64
+		if actualAtrLen < 0 || actualAtrLen > MAX_ATR_SIZE {
+			return .Err(iso7816.CardError.Transport("pcsc SCardStatus returned invalid ATR length"))
+		}
+		let atr = List[U8].WithCapacity(actualAtrLen)
+		var i: I64 = 0
+		for i < actualAtrLen {
+			atr.Push(atrBuf[i])
+			i += 1
+		}
+		let names = ParseMultiString(nameBuf.AsSlice()[0..nameBuf.Len()])
+		let rname = if names.Len() > 0 {
+			names[0]
+		} else {
+			self.readerName
+		}
+		.Ok(CardStatusInfo{
+			readerName: rname
+			state: state as I64 as U32
+			activeProtocol: proto as I64 as U32
+			atr: atr
+		})
+	}
+
+	/// Disconnects the card handle with the specified PC/SC disposition (idempotent).
+	pub fun Disconnect(var self, disposition: U32) -> Unit ! iso7816.CardError {
+		if !self.connected {
+			return .Ok(.())
+		}
+		self.connected = false
+		let fnDisc = self.ctx.vt.disconnect
+		let rc = unsafe { fnDisc.Call(self.cardHandle, disposition as PcscDword) }
+		if rc as I64 != 0 {
+			return .Err(PcscErr("SCardDisconnect", rc))
+		}
+		.Ok(.())
+	}
+}
+
+def PcscTransport: iso7816.CardTransport {
+	/// Transmits a single encoded Command APDU and returns the raw Response APDU (including SW1/SW2).
+	pub fun Transmit(var self, apdu: Slice[U8]) -> List[U8] ! iso7816.CardError {
+		if !self.connected {
+			return .Err(iso7816.CardError.Transport("pcsc card transport is disconnected"))
+		}
+		if apdu.Len() < 4 {
+			return .Err(iso7816.CardError.New(.InvalidApdu, "command APDU must be at least 4 bytes"))
+		}
+		let sendBuf = List[U8].WithCapacity(apdu.Len())
+		bytes.AppendSlice(sendBuf, apdu)
+		let sendPci = EncodeIoRequest(self.activeProtocol)
+		let recvPci = EncodeIoRequest(self.activeProtocol)
+		let recvBuf = ZeroBuffer(self.maxRecvBuf)
+		var recvLen: PcscDword = self.maxRecvBuf as PcscDword
+		let fnTx = self.ctx.vt.transmit
+		var rc: PcscLong = 0 as PcscLong
+		fixed (sendPci, recvPci, sendBuf, recvBuf) {
+			rc = unsafe {
+				fnTx.Call(
+					self.cardHandle,
+					sendPci.AsPtr(),
+					sendBuf.AsPtr(),
+					sendBuf.Len() as PcscDword,
+					.Some(recvPci.AsPtr()),
+					recvBuf.AsPtr(),
+					&recvLen,
+				)
+			}
+		}
+		if rc as I64 != 0 {
+			return .Err(PcscErr("SCardTransmit", rc))
+		}
+		let n = recvLen as I64
+		if n < 2 || n > recvBuf.Len() {
+			return .Err(iso7816.CardError.Transport("pcsc SCardTransmit returned invalid response length"))
+		}
+		let out = List[U8].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			out.Push(recvBuf[i])
+			i += 1
+		}
+		.Ok(out)
+	}
+
+	/// Returns the raw ISO 7816-3 Answer-To-Reset (ATR) bytes of the currently connected card.
+	pub fun Atr(self) -> List[U8] ! iso7816.CardError {
+		let info = try self.Status()
+		.Ok(info.atr)
+	}
+
+	/// Resets the card connection using `SCARD_RESET_CARD` and reconnects cleanly.
+	pub fun Reset(var self) -> Unit ! iso7816.CardError {
+		if !self.connected {
+			return .Err(iso7816.CardError.Transport("pcsc card transport is disconnected"))
+		}
+		let fnDisc = self.ctx.vt.disconnect
+		let rcDisc = unsafe {
+			fnDisc.Call(self.cardHandle, SCARD_RESET_CARD as PcscDword)
+		}
+		self.connected = false
+		if rcDisc as I64 != 0 {
+			return .Err(PcscErr("SCardDisconnect(RESET)", rcDisc))
+		}
+		let cReader = match ToCStrBytes(self.readerName) {
+			.Some(b) => b
+			.None => return .Err(iso7816.CardError.Transport("reader name contains interior NUL byte"))
+		}
+		let fnConn = self.ctx.vt.connect
+		var hCard: PcscCardHandle = 0 as PcscCardHandle
+		var activeProto: PcscDword = 0 as PcscDword
+		var rcConn: PcscLong = 0 as PcscLong
+		fixed (cReader) {
+			rcConn = unsafe {
+				fnConn.Call(
+					self.ctx.handle,
+					cReader.AsPtr(),
+					self.shareMode as PcscDword,
+					self.preferredProtocols as PcscDword,
+					&hCard,
+					&activeProto,
+				)
+			}
+		}
+		if rcConn as I64 != 0 {
+			return .Err(PcscErr("SCardConnect(Reset)", rcConn))
+		}
+		self.cardHandle = hCard
+		self.activeProtocol = activeProto as I64 as U32
+		self.connected = true
+		.Ok(.())
+	}
+}

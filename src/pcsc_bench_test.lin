@@ -1,0 +1,25 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+pub fun BenchParseMultiString(b: ^testing.Bench) {
+	let raw: List[U8] = [
+		'A' as U8, 'C' as U8, 'S' as U8, ' ' as U8, 'A' as U8, 'C' as U8, 'R' as U8, '1' as U8,
+		'2' as U8, '2' as U8, 'U' as U8, 0u8, 'Y' as U8, 'u' as U8, 'b' as U8, 'i' as U8, 'K' as U8,
+		'e' as U8, 'y' as U8, ' ' as U8, '5' as U8, 0u8, 0u8,
+	]
+	let sl = raw.AsSlice()
+	b.Iter { =>
+		let parsed = ParseMultiString(sl)
+		b.Keep(parsed.Len())
+	}
+}
+
+@Bench
+pub fun BenchEncodeIoRequest(b: ^testing.Bench) {
+	b.Iter { =>
+		let pci = EncodeIoRequest(SCARD_PROTOCOL_T1)
+		b.Keep(pci.Len())
+	}
+}

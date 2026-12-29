@@ -1,0 +1,187 @@
+@file:When(BuildTarget.IS_TEST)
+
+import bytes
+import dynload
+import iso7816
+import std.os
+import std.testing
+
+@Test
+pub fun TestMultiStringAndStatusHelpers(t: ^testing.Test) {
+	let raw: List[U8] = [
+		'R' as U8, '1' as U8, 0u8, 'R' as U8, 'e' as U8, 'a' as U8, 'd' as U8, 'e' as U8, 'r' as U8,
+		' ' as U8, '2' as U8, 0u8, 0u8,
+	]
+	let readers = ParseMultiString(raw.AsSlice())
+	t.Equal(readers.Len(), 2, "expected 2 readers")
+	t.Equal(readers[0], "R1", "first reader")
+	t.Equal(readers[1], "Reader 2", "second reader")
+
+	let empty: List[U8] = [0u8, 0u8]
+	t.Equal(ParseMultiString(empty.AsSlice()).Len(), 0, "empty multi-string")
+
+	t.Equal(PcscStatusName(SCARD_S_SUCCESS), "SCARD_S_SUCCESS", "success name")
+	t.Equal(PcscStatusName(SCARD_E_NO_READERS_AVAILABLE), "SCARD_E_NO_READERS_AVAILABLE", "no readers")
+	t.Assert(PcscStatusName(0x80109999u32).Len() > 0, "unknown status formatted")
+
+	let pci = EncodeIoRequest(SCARD_PROTOCOL_T1)
+	t.Assert(pci.Len() == 8 || pci.Len() == 16, "PCI request matches OS ABI size")
+
+	let cands = CandidatePcscLibraries("/custom/libpcsclite.so")
+	t.Equal(cands.Len(), 1, "explicit path only")
+	t.Equal(cands[0], "/custom/libpcsclite.so", "explicit path preserved")
+
+	match ToCStrBytes("bad\0name") {
+		.Some(_) => t.Fail("interior NUL must fail")
+		.None => {}
+	}
+}
+
+@Test
+pub fun TestLoadErrors(t: ^testing.Test) {
+	match PcscLib.Load("") {
+		.Ok(_) => t.Fail("empty path must fail")
+		.Err(_) => {}
+	}
+	match PcscLib.Load("/nonexistent/libmock_pcsc_missing.dylib") {
+		.Ok(_) => t.Fail("missing library must fail")
+		.Err(_) => {}
+	}
+}
+
+@Test
+pub fun TestMockPcscDylibEndToEndWithIso7816(t: ^testing.Test) {
+	let shimPath = match os.LookupEnv("LIN_PCSC_LIB") {
+		.Some(p) => p
+		.None => return
+	}
+	if shimPath.Len() == 0 {
+		return
+	}
+
+	let lib = match PcscLib.Load(shimPath) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("PcscLib.Load failed: " + e.ToString())
+			return
+		}
+	}
+	let ctx = match PcscContext.Establish(lib, SCARD_SCOPE_USER) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Establish failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = ctx.Release()
+	}
+
+	let readers = match ctx.ListReaders() {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("ListReaders failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(readers.Len(), 2, "expected 2 mock readers")
+	t.Equal(readers[0], "Lin Mock Reader 0", "reader 0 name")
+	t.Equal(readers[1], "Lin Mock Reader 1", "reader 1 name")
+
+	let transport = match ctx.Connect(readers[0], SCARD_SHARE_SHARED, SCARD_PROTOCOL_ANY) {
+		.Ok(tr) => tr
+		.Err(e) => {
+			t.Fail("Connect failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(transport.ActiveProtocol(), SCARD_PROTOCOL_T1, "active protocol T=1")
+
+	// Drive full ISO 7816-3/4 session over PcscTransport (exact CardTransport impl).
+	var session = iso7816.CardSession[PcscTransport].New(transport)
+	let atr = match session.Atr() {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("session.Atr failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(atr.SupportsT1(), "ATR must advertise T=1")
+	t.Equal(atr.historicalBytes.Len(), 5, "ATR historical bytes len")
+
+	// SELECT triggers 0x6106 -> automatic GET RESPONSE chaining returning "OKCARD" + 9000.
+	let aid: List[U8] = [
+		0xA0u8, 0x00u8, 0x00u8, 0x03u8, 0x08u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x01u8, 0x00u8,
+	]
+	let selResp = match session.SelectByAid(aid.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("SelectByAid failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(selResp.IsOk(), "SELECT + GET RESPONSE must return 9000")
+	t.Equal(bytes.ToStringBytes(selResp.data), "OKCARD", "chained payload matches")
+
+	// GET DATA returns 5A 02 12 34 90 00.
+	let gd = match session.GetData(0x5F50u16, 16) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("GetData failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(gd.Len(), 4, "GetData payload length")
+	t.Equal(gd[0], 0x5Au8, "GetData tag byte")
+
+	// Unknown INS returns SW=0x6D00 cleanly decoded via StatusWord.
+	let badCmd = iso7816.CommandApdu.New(0x00u8, 0xEEu8, 0x00u8, 0x00u8)
+	let badResp = match session.Transmit(badCmd) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("unknown INS Transmit failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(badResp.Sw(), 0x6D00u16, "SW1/SW2 decode 6D00")
+
+	// Reset card via CardTransport.Reset.
+	match session.Reset() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Reset failed: " + e.ToString())
+			return
+		}
+	}
+
+	var inner = session.IntoInner()
+	match inner.Disconnect(SCARD_LEAVE_CARD) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Disconnect failed: " + e.ToString())
+	}
+
+	// Verify C-side exact ABI assertions (0 ABI errors, >=1 reset, >=8 calls).
+	match dynload.Open(shimPath) {
+		.Ok(h) => {
+			defer {
+				dynload.Close(h)
+			}
+			match dynload.Sym(h, "mock_pcsc_stats") {
+				.Ok(sym) => {
+					let statsFn = sym.AsFunc[(*U32, *U32, *U32) -> Unit]()
+					var calls: U32 = 0u32
+					var errs: U32 = 0u32
+					var resets: U32 = 0u32
+					unsafe {
+						statsFn.Call(&calls, &errs, &resets)
+					}
+					t.Equal(errs, 0u32, "zero C-side ABI errors")
+					t.Assert(calls >= 8u32, "expected >= 8 PC/SC calls")
+					t.Assert(resets >= 1u32, "expected >= 1 reset")
+				}
+				.Err(e) => t.Fail("mock_pcsc_stats missing: " + e.ToString())
+			}
+		}
+		.Err(e) => t.Fail("re-open shim for stats failed: " + e.ToString())
+	}
+}
