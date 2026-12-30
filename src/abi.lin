@@ -156,52 +156,69 @@ fun FormatStatusHex(code: U32) -> String {
 /// matching the target OS ABI (8 bytes on macOS/Windows, 2*sizeof(long) on Linux).
 @When(BuildTarget.OS == .MacOS || BuildTarget.OS == .Windows)
 pub fun EncodeIoRequest(protocol: U32) -> List[U8] {
+	let raw: Array[U8, 8] = [
+		(protocol & 0xFFu32) as U8,
+		((protocol >> 8u32) & 0xFFu32) as U8,
+		((protocol >> 16u32) & 0xFFu32) as U8,
+		((protocol >> 24u32) & 0xFFu32) as U8,
+		8u8,
+		0u8,
+		0u8,
+		0u8,
+	]
 	let buf = List[U8].WithCapacity(8)
-	bytes.AppendU32Le(buf, protocol)
-	bytes.AppendU32Le(buf, 8u32)
+	buf.AppendSlice(raw.AsSlice())
 	buf
 }
 
 @When(BuildTarget.OS != .MacOS && BuildTarget.OS != .Windows)
 pub fun EncodeIoRequest(protocol: U32) -> List[U8] {
+	let raw: Array[U8, 16] = [
+		(protocol & 0xFFu32) as U8,
+		((protocol >> 8u32) & 0xFFu32) as U8,
+		((protocol >> 16u32) & 0xFFu32) as U8,
+		((protocol >> 24u32) & 0xFFu32) as U8,
+		0u8,
+		0u8,
+		0u8,
+		0u8,
+		16u8,
+		0u8,
+		0u8,
+		0u8,
+		0u8,
+		0u8,
+		0u8,
+		0u8,
+	]
 	let buf = List[U8].WithCapacity(16)
-	bytes.AppendU64Le(buf, protocol as U64)
-	bytes.AppendU64Le(buf, 16u64)
+	buf.AppendSlice(raw.AsSlice())
 	buf
 }
 
 /// Parses a PC/SC multi-string (`name1\0name2\0\0`) reader list safely.
 pub fun ParseMultiString(raw: Slice[U8]) -> List[String] {
-	let out: List[String] = []
+	let n = raw.Len()
+	let out = List[String].WithCapacity(4)
 	var start: I64 = 0
 	var i: I64 = 0
-	for i < raw.Len() {
+	for i < n {
 		if raw[i] == 0u8 {
 			if i == start {
 				break
 			}
-			let item = List[U8].WithCapacity(i - start)
-			var j = start
-			for j < i {
-				item.Push(raw[j])
-				j += 1
-			}
-			out.Push(bytes.ToStringBytes(item))
+			let sb = StringBuilder.WithCapacity(i - start)
+			sb.AppendSlice(raw[start..i])
+			out.Push(sb.Build())
 			start = i + 1
 		}
 		i += 1
 	}
-	if start < raw.Len() && i == raw.Len() {
-		let tail = List[U8].WithCapacity(raw.Len() - start)
-		var k = start
-		for k < raw.Len() {
-			if raw[k] != 0u8 {
-				tail.Push(raw[k])
-			}
-			k += 1
-		}
-		if tail.Len() > 0 {
-			out.Push(bytes.ToStringBytes(tail))
+	if start < n && i == n {
+		let sb = StringBuilder.WithCapacity(n - start)
+		sb.AppendSlice(raw[start..n])
+		if sb.Len() > 0 {
+			out.Push(sb.Build())
 		}
 	}
 	out
@@ -209,15 +226,17 @@ pub fun ParseMultiString(raw: Slice[U8]) -> List[String] {
 
 /// Converts a UTF-8 string into a NUL-terminated byte list, rejecting interior NUL bytes.
 pub fun ToCStrBytes(s: String) -> ?List[U8] {
+	let bs = s.Bytes()
+	let n = bs.Len()
 	var i: I64 = 0
-	for i < s.Len() {
-		if s.ByteAt(i) == 0 {
+	for i < n {
+		if bs[i] == 0u8 {
 			return .None
 		}
 		i += 1
 	}
-	let out = List[U8].WithCapacity(s.Len() + 1)
-	bytes.AppendString(out, s)
+	let out = List[U8].WithCapacity(n + 1)
+	out.AppendSlice(bs)
 	out.Push(0u8)
 	.Some(out)
 }

@@ -1,8 +1,7 @@
 //! Dynamic PC/SC library loader, context manager, and `iso7816.CardTransport` adapter.
 //!
-//! Designed strictly for lawful smart card communication over OS PC/SC stacks via `dynload 0.1.5`.
+//! Designed strictly for lawful smart card communication over OS PC/SC stacks via `dynload`.
 
-import bytes
 import core.ffi
 import dynload
 import iso7816
@@ -303,10 +302,8 @@ def PcscTransport {
 			return .Err(iso7816.CardError.Transport("pcsc SCardStatus returned invalid reader name length"))
 		}
 		let atr = List[U8].WithCapacity(actualAtrLen)
-		var i: I64 = 0
-		for i < actualAtrLen {
-			atr.Push(atrBuf[i])
-			i += 1
+		if actualAtrLen > 0 {
+			atr.AppendSlice(atrBuf.AsSlice()[0..actualAtrLen])
 		}
 		let nameSliceLen = if actualNameLen > 0 {
 			actualNameLen
@@ -365,7 +362,7 @@ def PcscTransport: iso7816.CardTransport {
 			return .Err(iso7816.CardError.Transport("pcsc receive buffer limit out of bounds"))
 		}
 		let sendBuf = List[U8].WithCapacity(apdu.Len())
-		bytes.AppendSlice(sendBuf, apdu)
+		sendBuf.AppendSlice(apdu)
 		let sendPci = EncodeIoRequest(self.activeProtocol)
 		let recvPci = EncodeIoRequest(self.activeProtocol)
 		let recvBuf = ZeroBuffer(self.maxRecvBuf)
@@ -395,11 +392,7 @@ def PcscTransport: iso7816.CardTransport {
 			return .Err(iso7816.CardError.Transport("pcsc SCardTransmit returned invalid response length"))
 		}
 		let out = List[U8].WithCapacity(n)
-		var i: I64 = 0
-		for i < n {
-			out.Push(recvBuf[i])
-			i += 1
-		}
+		out.AppendSlice(recvBuf.AsSlice()[0..n])
 		.Ok(out)
 	}
 
