@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Cross-platform PC/SC smart card transport for Lin (`>=0.22.0-rc.1`) implementing **`iso7816.CardTransport`** via dynamic library loading (`dynload`) over `PCSC.framework` (macOS), `libpcsclite.so.1` (Linux), and `winscard.dll` (Windows).
+Cross-platform PC/SC smart card transport for Lin (`>=0.22.0`) implementing **`iso7816.CardTransport`** via dynamic library loading (`dynload`) over `PCSC.framework` (macOS), `libpcsclite.so.1` (Linux), and `winscard.dll` (Windows).
 
 ## Features
 
@@ -15,7 +15,7 @@ Cross-platform PC/SC smart card transport for Lin (`>=0.22.0-rc.1`) implementing
 
 ```toml
 [dependencies]
-"lin-community/pcsc" = "^0.1.2"
+"lin-community/pcsc" = "^0.1.4"
 ```
 
 ## Benchmarks

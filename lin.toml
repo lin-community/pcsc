@@ -1,6 +1,6 @@
 [package]
 name = "pcsc"
-version = "0.1.3"
+version = "0.1.4"
 lin = ">=0.22.0"
 entry = "src"
 description = "Cross-OS PC/SC smart card reader transport implementing iso7816.CardTransport via dynload over PCSC.framework, libpcsclite.so.1, and winscard.dll."

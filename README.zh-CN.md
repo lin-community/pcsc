@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-面向 Lin（`>=0.22.0-rc.1`）的跨平台 PC/SC 智能卡读卡器传输层，基于 `dynload` 动态加载 macOS `PCSC.framework`、Linux `libpcsclite.so.1` 与 Windows `winscard.dll`，完整实现 **`iso7816.CardTransport`**。
+面向 Lin（`>=0.22.0`）的跨平台 PC/SC 智能卡读卡器传输层，基于 `dynload` 动态加载 macOS `PCSC.framework`、Linux `libpcsclite.so.1` 与 Windows `winscard.dll`，完整实现 **`iso7816.CardTransport`**。
 
 ## 特性
 
@@ -15,7 +15,7 @@
 
 ```toml
 [dependencies]
-"lin-community/pcsc" = "^0.1.2"
+"lin-community/pcsc" = "^0.1.4"
 ```
 
 ## 性能基准
